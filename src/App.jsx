@@ -175,8 +175,19 @@ function MonitorPage({onSave,pushNotice}){
  const stop=()=>{if(rafRef.current)cancelAnimationFrame(rafRef.current);streamRef.current?.getTracks().forEach(t=>t.stop());ctxRef.current?.close();ctxRef.current=null;streamRef.current=null;setActive(false);};
  useEffect(()=>()=>stop(),[]);
  useEffect(()=>{if(!active)return;const t=setInterval(()=>setElapsed(Math.floor((Date.now()-startRef.current)/1000)),1000);return()=>clearInterval(t);},[active]);
- const start=async()=>{try{const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});const ctx=new AudioContext();const src=ctx.createMediaStreamSource(stream);const analyser=ctx.createAnalyser();analyser.fftSize=2048;src.connect(analyser);const data=new Float32Array(analyser.fftSize);streamRef.current=stream;ctxRef.current=ctx;valsRef.current=[];startRef.current=Date.now();setElapsed(0);setPeak(0);setPermission('Microphone allowed');setActive(true);const tick=()=>{analyser.getFloatTimeDomainData(data);let sum=0;for(const x of data)sum+=x*x;const rms=Math.sqrt(sum/data.length);const dbfs=20*Math.log10(Math.max(rms,1e-7));const est=Math.max(0,Math.min(140,dbfs+offset));valsRef.current.push(est);const recent=valsRef.current.slice(-10);const avg=recent.reduce((a,b)=>a+b,0)/recent.length;setLevel(Number(avg.toFixed(1)));const displayedLevel = Number(avg.toFixed(1));
+const start=async()=>{
+if(!navigator.mediaDevices?.getUserMedia){
+pushNotice('Microphone is not supported. Please use localhost or HTTPS.');
+return;
+}
+try{
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});const ctx=new AudioContext();const src=ctx.createMediaStreamSource(stream);const analyser=ctx.createAnalyser();analyser.fftSize=2048;src.connect(analyser);const data=new Float32Array(analyser.fftSize);streamRef.current=stream;ctxRef.current=ctx;valsRef.current=[];startRef.current=Date.now();setElapsed(0);setPeak(0);setPermission('Microphone allowed');setActive(true);const tick=()=>{analyser.getFloatTimeDomainData(data);let sum=0;for(const x of data)sum+=x*x;const rms=Math.sqrt(sum/data.length);const dbfs=20*Math.log10(Math.max(rms,1e-7));const est=Math.max(0,Math.min(140,dbfs+offset));
+valsRef.current.push(est);
 
+const recent = valsRef.current.slice(-10);
+const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
+
+const displayedLevel = Number(avg.toFixed(1));
 setLevel(displayedLevel);
 setPeak(p => Math.max(p, displayedLevel));rafRef.current=requestAnimationFrame(tick);};tick();navigator.geolocation?.getCurrentPosition(p=>setCoords({lat:p.coords.latitude,lng:p.coords.longitude}),()=>{}, {enableHighAccuracy:true,timeout:7000});}catch(e){setPermission(e.name==='NotAllowedError'?'Microphone permission denied':e.message);pushNotice('Microphone could not start. Check browser permission and use localhost or HTTPS.');}};
 const save = () => {
