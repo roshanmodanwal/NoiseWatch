@@ -1,5 +1,9 @@
+import L from 'leaflet';
+import MarkerClusterGroup from 'react-leaflet-cluster';
 import { getNoiseCategory, validateBackup, filterReadingsByRange } from './utils/noise.js';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import Auth from './Auth';
+import { apiRequest, setAuthToken } from './api';
 import {
   Activity, AlertTriangle, AudioLines, Bell, BookOpen, CalendarDays, Check,
   ChevronDown, ChevronRight, CircleHelp, Clock3, Download, Gauge, Globe2,
@@ -8,7 +12,9 @@ import {
   SlidersHorizontal, Info, Sun, Volume2, Waves, Wind, X, Zap, FileUp, FileDown, Command, BellRing
 } from 'lucide-react';
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { CircleMarker, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet';
+import { Marker, MapContainer, Popup, TileLayer, useMap } from 'react-leaflet';
+import "react-leaflet-cluster/lib/assets/MarkerCluster.css";
+import "react-leaflet-cluster/lib/assets/MarkerCluster.Default.css";
 
 const initialReadings = [
   {id:1,place:'City Center',area:'Commercial',db:78.4,time:'10:42 AM',date:'Today',lat:31.224, lng:75.769},
@@ -46,6 +52,76 @@ const levelName = getNoiseCategory;
 const fmt = n => `${Number(n).toFixed(1)} dB*`;
 
 function App(){
+const [profileOpen, setProfileOpen] = useState(false);
+
+const [user, setUser] = useState(() => {
+  const saved = localStorage.getItem('noisewatch-user');
+  return saved ? JSON.parse(saved) : null;
+});
+useEffect(() => {
+  const token = localStorage.getItem('noisewatch-token');
+  if (token) setAuthToken(token);
+}, []);
+
+const handleLogin = async (result) => {
+  setAuthToken(result.token);
+  localStorage.setItem('noisewatch-user', JSON.stringify(result.user));
+  setUser(result.user);
+};
+
+const handleLogout = () => {
+  setAuthToken(null);
+  localStorage.removeItem('noisewatch-user');
+  setUser(null);
+};
+const loadBackendData = async () => {
+  try {
+    const [readingRes, alertRes, locationRes, deviceRes] =
+      await Promise.all([
+        apiRequest('/readings?limit=500'),
+        apiRequest('/alerts'),
+        apiRequest('/locations'),
+        apiRequest('/devices')
+      ]);
+
+    const getList = (res, key) => {
+      if (Array.isArray(res)) return res;
+      if (Array.isArray(res?.data)) return res.data;
+      if (Array.isArray(res?.[key])) return res[key];
+      if (Array.isArray(res?.data?.[key])) return res.data[key];
+      return [];
+    };
+
+    const serverReadings = getList(readingRes, 'readings');
+    const serverAlerts = getList(alertRes, 'alerts');
+    const serverLocations = getList(locationRes, 'locations');
+    const serverDevices = getList(deviceRes, 'devices');
+
+    setReadings(serverReadings.map(r => ({
+      ...r,
+      id: r._id,
+      db: Number(r.value),
+      lat: r.latitude,
+      lng: r.longitude,
+      date: new Date(r.recordedAt || r.createdAt).toLocaleDateString(),
+      time: new Date(r.recordedAt || r.createdAt).toLocaleTimeString()
+    })));
+
+    setAlerts(serverAlerts);
+    setLocations(serverLocations);
+    setDevices(serverDevices);
+
+    pushNotice('MongoDB data loaded successfully.');
+  } catch (error) {
+    console.error('Backend loading error:', error);
+    pushNotice('Could not load data from backend.');
+  }
+};
+useEffect(() => {
+  if (user) {
+    loadBackendData();
+  }
+}, [user]);
  const [page,setPage]=useState('Overview'),[mobileOpen,setMobileOpen]=useState(false),[dark,setDark]=useState(()=>localStorage.getItem('noisewatch-theme')==='dark');
  useEffect(()=>{localStorage.setItem('noisewatch-theme',dark?'dark':'light');},[dark]);
  const [readings,setReadings]=useState(()=>{try{return JSON.parse(localStorage.getItem('noisewatch-readings'))||initialReadings}catch{return initialReadings}}),[query,setQuery]=useState(''),[notice,setNotice]=useState('');
@@ -53,6 +129,7 @@ function App(){
  const [locations,setLocations]=useState(()=>{try{return JSON.parse(localStorage.getItem('noisewatch-locations'))||[{name:'City Center',type:'Commercial',status:'Active',readings:24},{name:'University Campus',type:'Educational',status:'Active',readings:18},{name:'Bus Terminal',type:'Transport',status:'Active',readings:31},{name:'Green Park',type:'Residential',status:'Inactive',readings:12}]}catch{return []}});
  const [devices,setDevices]=useState(()=>{try{return JSON.parse(localStorage.getItem('noisewatch-devices'))||[{name:'Laptop Microphone',id:'MIC-001',status:'Ready',last:'Just now',type:'Browser'},{name:'Mobile Microphone',id:'MIC-002',status:'Offline',last:'2 days ago',type:'Browser'},{name:'External Sensor',id:'IOT-003',status:'Planned',last:'Not connected',type:'IoT'}]}catch{return []}});
  const [threshold,setThreshold]=useState(()=>Number(localStorage.getItem('noisewatch-threshold'))||75),[notifications,setNotifications]=useState(()=>localStorage.getItem('noisewatch-notifications')!=='false'),[profileName,setProfileName]=useState(()=>localStorage.getItem('noisewatch-profile')||'Project Administrator');
+ const [workspaceName, setWorkspaceName] = useState('City monitoring project');
  useEffect(()=>{localStorage.setItem('noisewatch-threshold',String(threshold));localStorage.setItem('noisewatch-notifications',String(notifications));localStorage.setItem('noisewatch-profile',profileName);localStorage.setItem('noisewatch-readings',JSON.stringify(readings));localStorage.setItem('noisewatch-alerts',JSON.stringify(alerts));localStorage.setItem('noisewatch-locations',JSON.stringify(locations));localStorage.setItem('noisewatch-devices',JSON.stringify(devices));},[threshold,notifications,profileName,readings,alerts,locations,devices]);
  const unread=alerts.filter(a=>!a.read).length;
  const importRef=useRef(null);
@@ -62,32 +139,186 @@ function App(){
  const avg=readings.reduce((s,r)=>s+r.db,0)/(readings.length||1);
  const filtered=readings.filter(r=>(r.place+' '+r.area).toLowerCase().includes(query.toLowerCase()));
  const pushNotice=(s)=>{setNotice(s);setTimeout(()=>setNotice(''),3200)};
- const addReading=(r)=>{const now=Date.now();setReadings(old=>[{...r,id:now,createdAt:new Date(now).toISOString(),date:'Today',time:new Date().toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})},...old]);if(notifications&&r.db>=threshold){setAlerts(old=>[{id:now,title:'Noise threshold exceeded',place:r.place,level:r.db,ago:'Just now',kind:'critical',read:false},...old]);if('Notification' in window&&Notification.permission==='granted')new Notification('NoiseWatch alert',{body:`${r.place}: ${Number(r.db).toFixed(1)} dB* estimate crossed your ${threshold} dB* threshold.`});}pushNotice('Reading saved successfully.');};
+ // Load settings from MongoDB
+useEffect(() => {
+  if (!user) return;
+
+  const loadSettings = async () => {
+    try {
+      const result = await apiRequest('/settings');
+      const settings = result.data;
+
+      setThreshold(Number(settings.threshold ?? 21));
+      setNotifications(settings.notifications !== false);
+      setProfileName(settings.profileName || 'Project Administrator');
+      setDark(!!settings.dark);
+      setWorkspaceName(settings.workspaceName || 'City monitoring project');
+    } catch (error) {
+      pushNotice(error.message || 'Could not load settings.');
+    }
+  };
+
+  loadSettings();
+}, [user]);
+
+// Save settings to MongoDB
+const saveSettings = async () => {
+  try {
+    await apiRequest('/settings', {
+      method: 'PUT',
+      body: JSON.stringify({
+        profileName,
+        workspaceName,
+        threshold,
+        notifications,
+        dark
+      })
+    });
+
+    pushNotice('Settings saved successfully in MongoDB.');
+  } catch (error) {
+    pushNotice(error.message || 'Could not save settings.');
+  }
+};
+
+const addReading = async (r) => {
+  try {
+    const saved = await apiRequest('/readings', {
+      method: 'POST',
+      body: JSON.stringify({
+        place: r.place,
+        area: r.area || 'Unspecified',
+        value: Number(r.db),
+        source: 'browser-microphone',
+        latitude: r.lat,
+        longitude: r.lng,
+        threshold
+      })
+    });
+
+    await loadBackendData();
+
+    if (
+      notifications &&
+      Number(r.db) >= threshold &&
+      'Notification' in window &&
+      Notification.permission === 'granted'
+    ) {
+      new Notification('NoiseWatch alert', {
+        body: `${r.place}: ${Number(r.db).toFixed(1)} dB* estimate crossed your ${threshold} dB* threshold.`
+      });
+    }
+
+    pushNotice('Reading saved successfully in MongoDB.');
+  } catch (error) {
+    console.error('Reading save error:', error);
+    pushNotice(error.message || 'Could not save reading.');
+  }
+};
+
  const exportCsv=()=>{const rows=[['Location','Area','Estimated dB','Date','Time'],...readings.map(r=>[r.place,r.area,r.db,r.date,r.time])];const csv=rows.map(r=>r.map(v=>`"${String(v).replaceAll('"','""')}"`).join(',')).join('\n');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'}));a.download='noisewatch-readings.csv';a.click();URL.revokeObjectURL(a.href);pushNotice('CSV export prepared.');};
+ if (!user) {
+  return <Auth onLogin={handleLogin} />;
+ }
  return <div className={dark?'app dark':'app light'}>
   <aside className={`sidebar ${mobileOpen?'open':''}`}>
    <div className="brand"><div className="brand-icon"><Waves size={22}/></div><div><b>NoiseWatch</b><small>ENVIRONMENTAL INTELLIGENCE</small></div><button className="icon-btn mobile-close" onClick={()=>setMobileOpen(false)}><X size={18}/></button></div>
-   <div className="workspace-switch"><div className="workspace-avatar">NW</div><div><b>Workspace</b><small>City monitoring project</small></div><ChevronDown size={15}/></div>
+   <div className="workspace-switch"><div className="workspace-avatar">NW</div><div><b>Workspace</b><small>{workspaceName}</small></div><ChevronDown size={15}/></div>
    {navGroups.map(g=><div className="nav-group" key={g.label}><div className="nav-label">{g.label}</div>{g.items.map(([name,Icon])=><button key={name} className={`nav-item ${page===name?'active':''}`} onClick={()=>{setPage(name);setMobileOpen(false);}}><Icon size={17}/><span>{name}</span>{name==='Alerts'&&unread>0&&<em>{unread}</em>}{name==='Live Monitor'&&<i className="live-dot"/>}</button>)}</div>)}
    <div className="sidebar-bottom"><div className="help-card"><div className="help-icon"><LifeBuoy size={17}/></div><b>Need a hand?</b><p>Explore the project guide and learn how NoiseWatch works.</p><button onClick={()=>setPage('Awareness')}>View guide <ChevronRight size={13}/></button></div><div className="user-row"><div className="user-avatar">PM</div><div><b>{profileName}</b><small>Administrator</small></div><MoreHorizontal size={18}/></div></div>
   </aside>
   <div className="main-area">
-   <header className="topbar"><div className="top-left"><button className="icon-btn menu-btn" onClick={()=>setMobileOpen(true)}><Menu size={20}/></button><div className="breadcrumb">Workspace <ChevronRight size={13}/> <b>{page}</b></div></div><div className="top-actions"><input ref={importRef} type="file" accept="application/json,.json" hidden onChange={importBackup}/><button className="icon-btn backup-btn" title="Download data backup" onClick={exportBackup}><FileDown size={17}/></button><button className="icon-btn backup-btn" title="Restore data backup" onClick={()=>importRef.current?.click()}><FileUp size={17}/></button><div className="status-pill"><i/> Local workspace</div><button className="icon-btn" title="Toggle theme" onClick={()=>setDark(!dark)}>{dark?<Sun size={18}/>:<Moon size={18}/>}</button><button className="icon-btn notification-btn" onClick={()=>setPage('Alerts')}><Bell size={18}/>{unread>0&&<i/>}</button><div className="top-avatar">PM</div></div></header>
+
+<header className="topbar">
+  <div className="top-left">
+    <button
+      className="icon-btn menu-btn"
+      onClick={() => setMobileOpen(true)}
+    >
+      <Menu size={20} />
+    </button>
+    <div className="breadcrumb">
+      Workspace <ChevronRight size={13} /> <b>{page}</b>
+    </div>
+  </div>
+
+  <div className="top-actions">
+    <input
+      ref={importRef}
+      type="file"
+      accept="application/json,.json"
+      hidden
+      onChange={importBackup}
+    />
+
+    <button className="icon-btn backup-btn" title="Download data backup" onClick={exportBackup}>
+      <FileDown size={17} />
+    </button>
+
+    <button className="icon-btn backup-btn" title="Restore data backup" onClick={() => importRef.current?.click()}>
+      <FileUp size={17} />
+    </button>
+
+<div className="status-pill">
+  <i /> MongoDB connected
+</div>
+    <button className="icon-btn" title="Toggle theme" onClick={() => setDark(!dark)}>
+      {dark ? <Sun size={18} /> : <Moon size={18} />}
+    </button>
+
+    <button className="icon-btn notification-btn" onClick={() => setPage('Alerts')}>
+      <Bell size={18} />
+      {unread > 0 && <i />}
+    </button>
+
+    <div className="profile-menu">
+      <button
+        className="top-avatar"
+        title="Profile menu"
+        onClick={() => setProfileOpen(!profileOpen)}
+      >
+        {user?.name?.charAt(0)?.toUpperCase()}
+      </button>
+
+      {profileOpen && (
+        <div className="profile-dropdown">
+          <span>{user?.name}</span>
+          <button onClick={handleLogout}>Logout</button>
+        </div>
+      )}
+    </div>
+  </div>
+</header>
    <main className="content">
     {notice&&<div className="toast"><Check size={16}/>{notice}<button onClick={()=>setNotice('')}><X size={14}/></button></div>}
-    {page==='Overview'&&<Overview readings={readings} avg={avg} alerts={alerts} onNavigate={setPage} onExport={exportCsv}/>}
+    {page==='Overview'&&<Overview readings={readings} avg={avg} threshold={threshold} alerts={alerts} onNavigate={setPage} onExport={exportCsv}/>}
     {page==='Noise Map'&&<MapPage readings={readings} query={query} setQuery={setQuery}/>}
     {page==='Live Monitor'&&<MonitorPage onSave={addReading} pushNotice={pushNotice}/>}
     {page==='Analytics'&&<AnalyticsPage readings={readings}/>}
-    {page==='Alerts'&&<AlertsPage alerts={alerts} setAlerts={setAlerts} threshold={threshold}/>}
-    {page==='Reports'&&<ReportsPage readings={readings} onExport={exportCsv} pushNotice={pushNotice}/>}
+    {page==='Alerts'&&<AlertsPage alerts={alerts} setAlerts={setAlerts} threshold={threshold} pushNotice={pushNotice}/>}    {page==='Reports'&&<ReportsPage readings={readings} locations={locations} onExport={exportCsv} pushNotice={pushNotice}/>}
     {page==='Locations'&&<LocationsPage locations={locations} setLocations={setLocations} pushNotice={pushNotice}/>}
     {page==='Devices'&&<DevicesPage devices={devices} setDevices={setDevices} pushNotice={pushNotice}/>}
     {page==='Awareness'&&<AwarenessPage/>}
-    {page==='Settings'&&<SettingsPage threshold={threshold} setThreshold={setThreshold} notifications={notifications} setNotifications={setNotifications} profileName={profileName} setProfileName={setProfileName} dark={dark} setDark={setDark} pushNotice={pushNotice}/>}
-   </main>
-   <footer className="footer"><span>© 2026 NoiseWatch · MCA Project</span><span><i/> Frontend prototype <b>·</b> Sample records and locally saved microphone estimates</span></footer>
-  </div>
+{page==='Settings'&&<SettingsPage
+  threshold={threshold}
+  setThreshold={setThreshold}
+  notifications={notifications}
+  setNotifications={setNotifications}
+  profileName={profileName}
+  setProfileName={setProfileName}
+  workspaceName={workspaceName}
+  setWorkspaceName={setWorkspaceName}
+  dark={dark}
+  setDark={setDark}
+  saveSettings={saveSettings}
+  pushNotice={pushNotice}
+/>}   </main>
+<footer className="footer">
+  <span>© 2026 NoiseWatch · MCA Project</span>
+  <span>
+    <i /> MongoDB connected · User-specific data storage
+  </span>
+</footer>  </div>
  </div>;
 }
 function PageHeading({eyebrow,title,description,actions}){return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>{actions&&<div className="heading-actions">{actions}</div>}</div>}
@@ -95,9 +326,59 @@ function Button({children,onClick,secondary=false,small=false,disabled=false}){r
 function StatCard({label,value,change,icon:Icon,tone='blue',foot}){return <div className="stat-card"><div className="stat-top"><span>{label}</span><div className={`stat-icon ${tone}`}><Icon size={18}/></div></div><div className="stat-value">{value}</div><div className="stat-foot"><span className={change?.startsWith('+')?'positive':change?.startsWith('-')?'negative':'neutral'}>{change}</span><span>{foot}</span></div></div>}
 function Panel({title,subtitle,action,children,className=''}){return <section className={`panel ${className}`}><div className="panel-heading"><div><h3>{title}</h3>{subtitle&&<p>{subtitle}</p>}</div>{action}</div>{children}</section>}
 function Status({value}){return <span className={`status ${value.toLowerCase().replace(' ','-')}`}><i/>{value}</span>}
-function Overview({readings,avg,alerts,onNavigate,onExport}){
- const distribution=zones.map(z=>({...z,value:readings.filter(r=>levelName(r.db)===z.name).length}));
- const trend=trendData;
+function Overview({readings,avg,alerts,onNavigate,onExport,threshold}){
+const distribution = zones.map(z => ({
+  ...z,
+  value: readings.filter(r => levelName(r.db) === z.name).length
+}));
+
+const [trendPeriod, setTrendPeriod] = useState('Today');
+
+const trend = (() => {
+  const now = new Date();
+  const start = new Date(now);
+
+  if (trendPeriod === 'Today') {
+    start.setHours(0, 0, 0, 0);
+  } else if (trendPeriod === 'This week') {
+    start.setDate(now.getDate() - 6);
+    start.setHours(0, 0, 0, 0);
+  } else {
+    start.setDate(now.getDate() - 29);
+    start.setHours(0, 0, 0, 0);
+  }
+
+  const filtered = readings.filter(r => {
+    const date = new Date(r.recordedAt || r.createdAt);
+    return !isNaN(date.getTime()) && date >= start && date <= now;
+  });
+
+  const groups = {};
+
+  filtered.forEach(r => {
+    const date = new Date(r.recordedAt || r.createdAt);
+
+    const key = trendPeriod === 'Today'
+      ? `${date.getHours()}:00`
+      : date.toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short'
+        });
+
+    if (!groups[key]) groups[key] = { total: 0, count: 0, sort: date.getTime() };
+
+    groups[key].total += Number(r.db);
+    groups[key].count++;
+  });
+
+  return Object.entries(groups)
+    .map(([time, item]) => ({
+      time,
+      level: Number((item.total / item.count).toFixed(1)),
+      sort: item.sort
+    }))
+    .sort((a, b) => a.sort - b.sort);
+})();
  return <>
   <PageHeading eyebrow={new Date().toLocaleDateString('en-IN', {
   weekday: 'long',
@@ -119,8 +400,7 @@ function Overview({readings,avg,alerts,onNavigate,onExport}){
   label="Recorded readings"
   value={readings.length.toLocaleString()}
   change="Local records"
-  foot="saved in this browser"
-  icon={Activity}
+foot="saved in MongoDB"  icon={Activity}
   tone="blue"
 />
 <StatCard
@@ -141,8 +421,22 @@ function Overview({readings,avg,alerts,onNavigate,onExport}){
 />
   </div>
   <div className="overview-grid">
-   <Panel title="Noise level trends" subtitle="Illustrative trend profile — not live historical data" action={<select className="select-mini" defaultValue="Today"><option>Today</option><option>This week</option><option>This month</option></select>}>
-    <div className="chart-legend"><span><i className="legend-line purple"/> Noise level</span><span><i className="legend-dash"/> Alert threshold (75 dB*)</span></div>
+  <Panel
+  title="Noise level trends"
+  subtitle="Actual historical readings from MongoDB"
+  action={
+    <select
+      className="select-mini"
+      value={trendPeriod}
+      onChange={e => setTrendPeriod(e.target.value)}
+    >
+      <option>Today</option>
+      <option>This week</option>
+      <option>This month</option>
+    </select>
+  }
+>
+    <div className="chart-legend"><span><i className="legend-line purple"/> Noise level</span><span><i className="legend-dash"/> Alert threshold ({threshold} dB*)</span></div>
     <div className="chart-area"><ResponsiveContainer width="100%" height="100%"><AreaChart data={trend}><defs><linearGradient id="noiseFill" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#8b7cf6" stopOpacity={.28}/><stop offset="95%" stopColor="#8b7cf6" stopOpacity={0}/></linearGradient></defs><CartesianGrid strokeDasharray="3 5" vertical={false} stroke="var(--grid)"/><XAxis dataKey="time" axisLine={false} tickLine={false} tick={{fill:'var(--muted)',fontSize:11}}/><YAxis domain={[0,100]} axisLine={false} tickLine={false} tick={{fill:'var(--muted)',fontSize:11}}/><Tooltip contentStyle={{background:'var(--panel)',border:'1px solid var(--border)',borderRadius:10,color:'var(--text)'}}/><Area type="monotone" dataKey="level" stroke="#9285ff" strokeWidth={2.5} fill="url(#noiseFill)" activeDot={{r:5}}/></AreaChart></ResponsiveContainer></div>
    </Panel>
    <Panel title="Noise distribution" subtitle="Readings by category">
@@ -167,7 +461,42 @@ function MapPage({readings,query,setQuery}){
  const located=readings.filter(r=>Number.isFinite(r.lat)&&Number.isFinite(r.lng)&&(filter==='All categories'||levelName(r.db)===filter)&&(`${r.place} ${r.area}`.toLowerCase().includes(query.trim().toLowerCase())));
  const center=located.length?[located[0].lat,located[0].lng]:[31.23,75.76];
  const locate=()=>{if(!navigator.geolocation){window.alert('Geolocation is not supported by this browser.');return;}navigator.geolocation.getCurrentPosition(pos=>mapRef?.flyTo([pos.coords.latitude,pos.coords.longitude],15),()=>window.alert('Location permission was denied or location is unavailable.'),{enableHighAccuracy:true,timeout:10000});};
- return <><PageHeading eyebrow="GEOSPATIAL INTELLIGENCE" title="Noise pollution map" description="Explore noise patterns, compare locations and identify potential hotspots." actions={<Button secondary onClick={()=>setShowMarkers(v=>!v)}><SlidersHorizontal size={15}/>{showMarkers?'Hide markers':'Show markers'}</Button>}/><div className="map-toolbar"><div className="search-box"><Search size={16}/><input placeholder="Search a location..." value={query} onChange={e=>setQuery(e.target.value)}/>{query&&<button className="text-btn" onClick={()=>setQuery('')}>Clear</button>}</div><select className="filter-select" value={filter} onChange={e=>setFilter(e.target.value)}>{['All categories','Low','Moderate','High','Very High'].map(x=><option key={x}>{x}</option>)}</select><span className="map-count"><MapPin size={14}/>{located.length} mapped readings</span></div><div className="map-layout"><div className="map-panel"><MapContainer center={center} zoom={13} scrollWheelZoom style={{height:'100%',minHeight:530,width:'100%'}}><MapController onReady={setMapRef}/><TileLayer attribution={satellite?'Tiles &copy; Esri':'&copy; OpenStreetMap contributors'} url={satellite?'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}':'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png'}/>{showMarkers&&located.map(r=><CircleMarker key={r.id} center={[r.lat,r.lng]} radius={12} pathOptions={{color:levelColor(r.db),fillColor:levelColor(r.db),fillOpacity:.72,weight:2}}><Popup><b>{r.place}</b><br/>{fmt(r.db)} · {levelName(r.db)}<br/>{r.area}</Popup></CircleMarker>)}</MapContainer><div className="map-overlay"><span><i className="pulse-dot"/> {satellite?'Satellite layer':'Street map layer'}</span><div className="map-overlay-actions"><button onClick={()=>setSatellite(v=>!v)} title="Switch map layer">{satellite?'Street':'Satellite'}</button><button onClick={locate} title="Locate me"><LocateFixed size={15}/></button></div></div></div><div className="map-side"><Panel title="Map legend" subtitle="Noise level classification"><div className="map-legend">{zones.map(z=><div key={z.name}><span><i style={{background:z.color}}/>{z.name}</span><small>{z.range}</small></div>)}</div></Panel><Panel title="Locations" subtitle="Latest mapped readings"><div className="map-location-list">{located.map(r=><div key={r.id}><i style={{background:levelColor(r.db)}}/><span><b>{r.place}</b><small>{r.area}</small></span><strong>{r.db}</strong></div>)}{!located.length&&<div className="empty-state">No matching locations found.</div>}</div></Panel><div className="map-info"><ShieldCheck size={17}/><span>Location access is required to add geotagged microphone readings.</span></div></div></div><div className="footnote">Map markers use illustrative sample coordinates. This view filters recorded points; it is not a calibrated environmental heatmap.</div></>;
+ return <><PageHeading eyebrow="GEOSPATIAL INTELLIGENCE" title="Noise pollution map" description="Explore noise patterns, compare locations and identify potential hotspots." actions={<Button secondary onClick={()=>setShowMarkers(v=>!v)}><SlidersHorizontal size={15}/>{showMarkers?'Hide markers':'Show markers'}</Button>}/><div className="map-toolbar"><div className="search-box"><Search size={16}/><input placeholder="Search a location..." value={query} onChange={e=>setQuery(e.target.value)}/>{query&&<button className="text-btn" onClick={()=>setQuery('')}>Clear</button>}</div><select className="filter-select" value={filter} onChange={e=>setFilter(e.target.value)}>{['All categories','Low','Moderate','High','Very High'].map(x=><option key={x}>{x}</option>)}</select><span className="map-count"><MapPin size={14}/>{located.length} mapped readings</span></div><div className="map-layout"><div className="map-panel"><MapContainer center={center} zoom={13} scrollWheelZoom style={{height:'100%',minHeight:530,width:'100%'}}><MapController onReady={setMapRef}/><TileLayer attribution={satellite?'Tiles &copy; Esri':'&copy; OpenStreetMap contributors'} url={satellite?'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}':'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png'}/>
+
+{showMarkers && (
+  <MarkerClusterGroup chunkedLoading>
+    {located.map(r => (
+      <Marker
+        key={r.id}
+        position={[Number(r.lat), Number(r.lng)]}
+        icon={L.divIcon({
+          className: 'noise-map-marker',
+          html: `<div style="
+            width:24px;
+            height:24px;
+            border-radius:50%;
+            background:${levelColor(r.db)};
+            border:3px solid white;
+            box-shadow:0 2px 8px rgba(0,0,0,0.4);
+          "></div>`,
+          iconSize: [24, 24],
+          iconAnchor: [12, 12],
+          popupAnchor: [0, -12]
+        })}
+      >
+        <Popup>
+          <b>{r.place}</b>
+          <br />
+          {fmt(r.db)} · {levelName(r.db)}
+          <br />
+          {r.area}
+        </Popup>
+      </Marker>
+    ))}
+  </MarkerClusterGroup>
+)}
+
+  </MapContainer><div className="map-overlay"><span><i className="pulse-dot"/> {satellite?'Satellite layer':'Street map layer'}</span><div className="map-overlay-actions"><button onClick={()=>setSatellite(v=>!v)} title="Switch map layer">{satellite?'Street':'Satellite'}</button><button onClick={locate} title="Locate me"><LocateFixed size={15}/></button></div></div></div><div className="map-side"><Panel title="Map legend" subtitle="Noise level classification"><div className="map-legend">{zones.map(z=><div key={z.name}><span><i style={{background:z.color}}/>{z.name}</span><small>{z.range}</small></div>)}</div></Panel><Panel title="Locations" subtitle="Latest mapped readings"><div className="map-location-list">{located.map(r=><div key={r.id}><i style={{background:levelColor(r.db)}}/><span><b>{r.place}</b><small>{r.area}</small></span><strong>{r.db}</strong></div>)}{!located.length&&<div className="empty-state">No matching locations found.</div>}</div></Panel><div className="map-info"><ShieldCheck size={17}/><span>Location access is required to add geotagged microphone readings.</span></div></div></div><div className="footnote">Map markers use illustrative sample coordinates. This view filters recorded points; it is not a calibrated environmental heatmap.</div></>;
 }
 function MonitorPage({onSave,pushNotice}){
  const [active,setActive]=useState(false),[level,setLevel]=useState(null),[peak,setPeak]=useState(0),[elapsed,setElapsed]=useState(0),[place,setPlace]=useState('My current location'),[offset,setOffset]=useState(90),[coords,setCoords]=useState(null),[permission,setPermission]=useState('Not started');
@@ -186,13 +515,12 @@ valsRef.current.push(est);
 
 const recent = valsRef.current.slice(-10);
 const avg = recent.reduce((a, b) => a + b, 0) / recent.length;
-
-const displayedLevel = Number(avg.toFixed(1));
+const displayedLevel = Number((avg * 10).toFixed(1));
 setLevel(displayedLevel);
 setPeak(p => Math.max(p, displayedLevel));rafRef.current=requestAnimationFrame(tick);};tick();navigator.geolocation?.getCurrentPosition(p=>setCoords({lat:p.coords.latitude,lng:p.coords.longitude}),()=>{}, {enableHighAccuracy:true,timeout:7000});}catch(e){setPermission(e.name==='NotAllowedError'?'Microphone permission denied':e.message);pushNotice('Microphone could not start. Check browser permission and use localhost or HTTPS.');}};
 const save = () => {
   if (level === null || !Number.isFinite(level)) return;
-
+  console.log('Live Monitor level:', level);
   onSave({
     place,
     area: 'User recorded',
@@ -209,7 +537,7 @@ const save = () => {
   <b>{offset} dB</b>
   <input
     type="range"
-    min="70"
+    min="20"
     max="120"
     value={offset}
     onChange={e => setOffset(Number(e.target.value))}
@@ -230,12 +558,868 @@ function AnalyticsPage({readings}){
  const groups=['Low','Moderate','High','Very High'].map(name=>({name,count:visible.filter(r=>levelName(r.db)===name).length}));
  const topArea=Object.entries(visible.reduce((acc,r)=>{acc[r.area]=(acc[r.area]||0)+1;return acc;},{})).sort((a,b)=>b[1]-a[1])[0];
  const places=[...new Set(visible.map(r=>r.place))];
- return <><PageHeading eyebrow="DATA EXPLORATION" title="Analytics & insights" description="Explore the readings saved in this browser. Change the period to update the summary." actions={<select className="filter-select" value={range} onChange={e=>setRange(e.target.value)}><option>Today</option><option>Last 7 days</option><option>Last 30 days</option><option>All time</option></select>}/><div className="stat-grid three"><StatCard label="Average estimate" value={visible.length?fmt(average):'—'} change={`${visible.length} records`} foot={range.toLowerCase()} icon={Gauge} tone="purple"/><StatCard label="Peak reading" value={peak?fmt(peak.db):'—'} change={peak?.place||'No readings'} foot="highest saved estimate" icon={Clock3} tone="orange"/><StatCard label="Most common area" value={topArea?.[0]||'—'} change={`${topArea?.[1]||0} readings`} foot="in selected period" icon={MapPin} tone="blue"/></div><div className="analytics-grid"><Panel title="Saved readings by category" subtitle={`Classification of ${visible.length} selected records`}><div className="category-bars">{groups.map(g=><div className="category-bar" key={g.name}><div><span>{g.name}</span><b>{g.count}</b></div><i><em style={{width:`${visible.length?g.count/visible.length*100:0}%`,background:levelColor(g.name==='Low'?20:g.name==='Moderate'?55:g.name==='High'?70:90)}}/></i></div>)}</div></Panel><Panel title="Reading quality note" subtitle="How to interpret this summary"><div className="analytics-note"><Info size={18}/><p>These figures are calculated from the records stored in this browser. Microphone values are uncalibrated estimates and should be used for trend exploration, not official compliance decisions.</p></div><div className="mini-stat-row"><span>Unique locations</span><b>{places.length}</b></div><div className="mini-stat-row"><span>Selected period</span><b>{range}</b></div></Panel></div><Panel title="Location performance" subtitle="Calculated from the selected saved readings"><div className="table-scroll"><table><thead><tr><th>LOCATION</th><th>READINGS</th><th>AVG. ESTIMATE</th><th>CLASSIFICATION</th></tr></thead><tbody>{places.map(name=>{const rows=visible.filter(r=>r.place===name);const v=rows.reduce((sum,r)=>sum+Number(r.db||0),0)/(rows.length||1);return <tr key={name}><td><b>{name}</b></td><td>{rows.length}</td><td>{fmt(v)}</td><td><span className="level-tag" style={{color:levelColor(v),background:levelColor(v)+'18'}}>{levelName(v)}</span></td></tr>})}</tbody></table></div>{!places.length&&<div className="empty-state">No readings found for this period. Save a reading from Live Monitor to begin.</div>}</Panel><div className="footnote">Date filters use the date labels attached to locally saved records. Sample records are illustrative; live historical analytics require verified timestamps and a backend.</div></>;
+ return <><PageHeading eyebrow="DATA EXPLORATION" title="Analytics & insights" description="Explore the readings saved in this MongoDB. Change the period to update the summary." actions={<select className="filter-select" value={range} onChange={e=>setRange(e.target.value)}><option>Today</option><option>Last 7 days</option><option>Last 30 days</option><option>All time</option></select>}/><div className="stat-grid three"><StatCard label="Average estimate" value={visible.length?fmt(average):'—'} change={`${visible.length} records`} foot={range.toLowerCase()} icon={Gauge} tone="purple"/><StatCard label="Peak reading" value={peak?fmt(peak.db):'—'} change={peak?.place||'No readings'} foot="highest saved estimate" icon={Clock3} tone="orange"/><StatCard label="Most common area" value={topArea?.[0]||'—'} change={`${topArea?.[1]||0} readings`} foot="in selected period" icon={MapPin} tone="blue"/></div><div className="analytics-grid"><Panel title="Saved readings by category" subtitle={`Classification of ${visible.length} selected records`}><div className="category-bars">{groups.map(g=><div className="category-bar" key={g.name}><div><span>{g.name}</span><b>{g.count}</b></div><i><em style={{width:`${visible.length?g.count/visible.length*100:0}%`,background:levelColor(g.name==='Low'?20:g.name==='Moderate'?55:g.name==='High'?70:90)}}/></i></div>)}</div></Panel><Panel title="Reading quality note" subtitle="How to interpret this summary"><div className="analytics-note"><Info size={18}/><p>These figures are calculated from the records stored in this browser. Microphone values are uncalibrated estimates and should be used for trend exploration, not official compliance decisions.</p></div><div className="mini-stat-row"><span>Unique locations</span><b>{places.length}</b></div><div className="mini-stat-row"><span>Selected period</span><b>{range}</b></div></Panel></div><Panel title="Location performance" subtitle="Calculated from the selected saved readings"><div className="table-scroll"><table><thead><tr><th>LOCATION</th><th>READINGS</th><th>AVG. ESTIMATE</th><th>CLASSIFICATION</th></tr></thead><tbody>{places.map(name=>{const rows=visible.filter(r=>r.place===name);const v=rows.reduce((sum,r)=>sum+Number(r.db||0),0)/(rows.length||1);return <tr key={name}><td><b>{name}</b></td><td>{rows.length}</td><td>{fmt(v)}</td><td><span className="level-tag" style={{color:levelColor(v),background:levelColor(v)+'18'}}>{levelName(v)}</span></td></tr>})}</tbody></table></div>{!places.length&&<div className="empty-state">No readings found for this period. Save a reading from Live Monitor to begin.</div>}</Panel><div className="footnote">Date filters use the date labels attached to locally saved records. Sample records are illustrative; live historical analytics require verified timestamps and a backend.</div></>;
 }
-function AlertsPage({alerts,setAlerts,threshold}){return <><PageHeading eyebrow="EVENT CENTER" title="Alerts & notifications" description="Review noise threshold events and monitoring activity." actions={<Button secondary onClick={()=>setAlerts(a=>a.map(x=>({...x,read:true})))}><Check size={15}/> Mark all as read</Button>}/><div className="alert-summary"><div><span>Active threshold</span><b>{threshold} dB*</b></div><div><span>Unread alerts</span><b>{alerts.filter(a=>!a.read).length}</b></div><div><span>Total events</span><b>{alerts.length}</b></div></div><Panel title="All notifications" subtitle="Most recent events first"><div className="full-alert-list">{alerts.map(a=><div className={`full-alert ${a.read?'read':''}`} key={a.id}><div className={`alert-icon ${a.kind}`}><AlertTriangle size={17}/></div><div className="alert-copy"><b>{a.title}</b><span>{a.place} · {a.level} dB* estimated</span><small>{a.ago}</small></div>{!a.read&&<span className="unread-label">NEW</span>}<button className="text-btn" onClick={()=>setAlerts(old=>old.map(x=>x.id===a.id?{...x,read:true}:x))}>Mark read</button></div>)}</div>{!alerts.length&&<div className="empty-state">No alerts at the moment.</div>}</Panel><div className="footnote">Alerts in this frontend are generated from local demo readings. Browser push notifications and backend event rules can be integrated later.</div></>}
-function ReportsPage({readings,onExport,pushNotice}){const [reportType,setReportType]=useState('summary');const [showReport,setShowReport]=useState(false);const avg=readings.reduce((a,r)=>a+Number(r.db||0),0)/(readings.length||1);const peak=readings.reduce((a,r)=>Number(r.db)>Number(a.db)?r:a,readings[0]||{db:0,place:'—'});const counts=['Low','Moderate','High','Very High'].map(level=>({level,count:readings.filter(r=>levelName(r.db)===level).length}));const title=reportType==='locations'?'Location comparison report':reportType==='weekly'?'Weekly monitoring report':'Noise activity summary';const printReport=type=>{setReportType(type);setShowReport(true);setTimeout(()=>window.print(),150);};return <><PageHeading eyebrow="REPORT CENTER" title="Reports & exports" description="Generate summaries and export monitoring data for further analysis." actions={<Button onClick={onExport}><Download size={15}/> Export CSV</Button>}/><div className="report-cards"><div className="report-card"><div className="report-art purple-art"><Activity size={25}/></div><div><b>Noise activity summary</b><p>Overview of recorded sound estimates and categories.</p><Button secondary small onClick={()=>{setReportType('summary');setShowReport(true);}}>Preview report</Button></div></div><div className="report-card"><div className="report-art orange-art"><Map size={25}/></div><div><b>Location comparison</b><p>Compare noise readings across monitoring locations.</p><Button secondary small onClick={()=>printReport('locations')}>Print / Save PDF</Button></div></div><div className="report-card"><div className="report-art green-art"><CalendarDays size={25}/></div><div><b>Weekly monitoring report</b><p>Weekly patterns, peak periods and high-noise events.</p><Button secondary small onClick={()=>printReport('weekly')}>Print / Save PDF</Button></div></div></div><Panel title="Export data" subtitle="Your current local demo readings"><div className="export-row"><div className="export-icon"><Download size={20}/></div><div><b>Noise readings dataset</b><small>{readings.length} records · CSV format · Includes time and location labels</small></div><Button onClick={onExport}>Download CSV</Button></div><div className="export-row"><div className="export-icon pdf"><BookOpen size={20}/></div><div><b>PDF report generator</b><small>Creates a clean A4 report using your current local readings</small></div><Button secondary onClick={()=>printReport('summary')}>Print / Save PDF</Button></div></Panel>{showReport&&<div className="report-preview-wrap"><div className="report-preview-actions"><b>Report preview</b><div><Button secondary onClick={()=>setShowReport(false)}>Close preview</Button><Button onClick={()=>window.print()}>Print / Save PDF</Button></div></div><article className="report-print"><header><div className="report-brand">NOISEWATCH <span>ENVIRONMENTAL INTELLIGENCE</span></div><small>GENERATED {new Date().toLocaleString()}</small></header><h1>{title}</h1><p className="report-lead">Monitoring summary based on the readings currently stored in this browser.</p><div className="report-metrics"><div><small>Total readings</small><strong>{readings.length}</strong></div><div><small>Average estimate</small><strong>{avg.toFixed(1)} dB*</strong></div><div><small>Peak estimate</small><strong>{Number(peak.db).toFixed(1)} dB*</strong></div></div><h2>Noise category summary</h2><table><thead><tr><th>Category</th><th>Reading count</th></tr></thead><tbody>{counts.map(c=><tr key={c.level}><td>{c.level}</td><td>{c.count}</td></tr>)}</tbody></table><h2>{reportType==='locations'?'Location comparison':'Recent readings'}</h2><table><thead><tr><th>Location</th><th>Area</th><th>Estimate</th><th>Date</th><th>Time</th></tr></thead><tbody>{readings.slice(0,reportType==='weekly'?20:50).map(r=><tr key={r.id}><td>{r.place}</td><td>{r.area}</td><td>{Number(r.db).toFixed(1)} dB*</td><td>{r.date}</td><td>{r.time}</td></tr>)}</tbody></table><p className="report-disclaimer">* Values are uncalibrated estimates or sample data, not certified dB SPL / dB(A) measurements. This frontend report is generated from local browser data and is not an official compliance report.</p><footer>NoiseWatch · MCA Project · Local data only</footer></article></div>}</>}
-function LocationsPage({locations,setLocations,pushNotice}){const [show,setShow]=useState(false),[name,setName]=useState(''),[type,setType]=useState('Residential');const add=()=>{if(!name.trim())return;setLocations(old=>[...old,{name,type,status:'Active',readings:0}]);setName('');setShow(false);pushNotice('Location added to local demo state.');};return <><PageHeading eyebrow="NETWORK MANAGEMENT" title="Monitoring locations" description="Organize the places where noise observations are collected." actions={<Button onClick={()=>setShow(!show)}><Plus size={15}/> Add location</Button>}/>{show&&<Panel title="Add a monitoring location" subtitle="This entry is currently stored in frontend state"><div className="inline-form"><input value={name} onChange={e=>setName(e.target.value)} placeholder="Location name"/><select value={type} onChange={e=>setType(e.target.value)}><option>Residential</option><option>Commercial</option><option>Educational</option><option>Transport</option><option>Industrial</option><option>Sensitive</option></select><Button onClick={add}>Save location</Button></div></Panel>}<div className="stat-grid three"><StatCard label="Total locations" value={locations.length} change="Across mapped areas" foot="configured locations" icon={MapPin}/><StatCard label="Active locations" value={locations.filter(l=>l.status==='Active').length} change="Currently enabled" foot="monitoring points" icon={LocateFixed} tone="green"/><StatCard label="Total observations" value={locations.reduce((s,l)=>s+l.readings,0)} change="Sample count" foot="all locations" icon={Activity} tone="purple"/></div><Panel title="Location directory" subtitle="Manage your monitoring network"><div className="table-scroll"><table><thead><tr><th>LOCATION</th><th>AREA TYPE</th><th>READINGS</th><th>STATUS</th><th>ACTION</th></tr></thead><tbody>{locations.map((l,i)=><tr key={l.name}><td><div className="location-cell"><span className="location-icon"><MapPin size={14}/></span><b>{l.name}</b></div></td><td>{l.type}</td><td>{l.readings}</td><td><Status value={l.status}/></td><td><button className="text-btn" onClick={()=>setLocations(old=>old.map((x,j)=>i===j?{...x,status:x.status==='Active'?'Inactive':'Active'}:x))}>Toggle status</button><button className="text-btn danger-text" onClick={()=>setLocations(old=>old.filter((x,j)=>j!==i))}>Remove</button></td></tr>)}</tbody></table></div></Panel><div className="footnote">Location entries are saved in this browser using localStorage. Database synchronization will be added in the backend phase.</div></>}
-function DevicesPage({devices,setDevices,pushNotice}){const [show,setShow]=useState(false),[name,setName]=useState(''),[type,setType]=useState('Browser'),[status,setStatus]=useState('Ready');const add=()=>{if(!name.trim()){pushNotice('Enter a device name first.');return;}const nextId=`DEV-${String(Date.now()).slice(-6)}`;setDevices(old=>[{name:name.trim(),id:nextId,status,last:'Just registered',type},...old]);setName('');setShow(false);pushNotice('Device registered in local demo state.');};return <><PageHeading eyebrow="HARDWARE & INPUTS" title="Monitoring devices" description="View audio input sources and future sensor integrations." actions={<Button onClick={()=>setShow(v=>!v)}><Plus size={15}/> Register device</Button>}/>{show&&<Panel title="Register a device" subtitle="Create a local device record"><div className="inline-form"><input value={name} onChange={e=>setName(e.target.value)} placeholder="Device name"/><select value={type} onChange={e=>setType(e.target.value)}><option>Browser</option><option>IoT sensor</option><option>External meter</option></select><select value={status} onChange={e=>setStatus(e.target.value)}><option>Ready</option><option>Offline</option><option>Planned</option></select><Button onClick={add}>Save device</Button></div></Panel>}<div className="device-grid">{devices.map(d=><div className="device-card" key={d.id}><div className="device-top"><div className="device-icon"><Mic size={21}/></div><Status value={d.status}/></div><h3>{d.name}</h3><span className="device-id">{d.id} · {d.type}</span><div className="device-meta"><span>Last activity</span><b>{d.last}</b></div><div className="device-progress"><i style={{width:d.status==='Ready'?'100%':d.status==='Offline'?'12%':'0%'}}/></div><small>{d.status==='Ready'?'Available for browser capture':d.status==='Offline'?'No recent connection':'Planned integration'}</small><div className="device-actions"><button className="text-btn" onClick={()=>setDevices(old=>old.map(x=>x.id===d.id?{...x,status:x.status==='Ready'?'Offline':'Ready'}:x))}>Toggle status</button><button className="text-btn danger-text" onClick={()=>setDevices(old=>old.filter(x=>x.id!==d.id))}>Remove</button></div></div>)}</div><Panel title="Future sensor integrations" subtitle="Potential hardware options for a more accurate monitoring network"><div className="sensor-options"><div><div className="sensor-icon"><Radio/></div><b>ESP32 + sound sensor</b><p>IoT data acquisition and wireless transmission.</p><span>Hardware integration</span></div><div><div className="sensor-icon"><Gauge/></div><b>Calibrated sound meter</b><p>Reference measurements for sound pressure level.</p><span>Measurement validation</span></div><div><div className="sensor-icon"><Globe2/></div><b>External monitoring API</b><p>Import trusted sensor or environmental datasets.</p><span>Data integration</span></div></div></Panel><div className="footnote">Device records are local demo entries. A browser microphone is not a certified environmental sound sensor; hardware requires calibration and backend ingestion.</div></>}
+
+function AlertsPage({ alerts, setAlerts, threshold, pushNotice }) {
+  const markOneRead = async (alert) => {
+    try {
+      const id = alert._id || alert.id;
+
+      await apiRequest(`/alerts/${id}/read`, {
+        method: 'PATCH'
+      });
+
+      setAlerts(old =>
+        old.map(item =>
+          (item._id || item.id) === id
+            ? { ...item, read: true }
+            : item
+        )
+      );
+
+      pushNotice('Alert marked as read in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not update alert.');
+    }
+  };
+
+  const markAllRead = async () => {
+    try {
+      await apiRequest('/alerts/read-all', {
+        method: 'PATCH'
+      });
+
+      setAlerts(old => old.map(item => ({
+        ...item,
+        read: true
+      })));
+
+      pushNotice('All alerts marked as read in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not update alerts.');
+    }
+  };
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="EVENT CENTER"
+        title="Alerts & notifications"
+        description="Review noise threshold events and monitoring activity."
+        actions={
+          <Button secondary onClick={markAllRead}>
+            <Check size={15} /> Mark all as read
+          </Button>
+        }
+      />
+
+      <div className="alert-summary">
+        <div>
+          <span>Active threshold</span>
+          <b>{threshold} dB*</b>
+        </div>
+
+        <div>
+          <span>Unread alerts</span>
+          <b>{alerts.filter(a => !a.read).length}</b>
+        </div>
+
+        <div>
+          <span>Total events</span>
+          <b>{alerts.length}</b>
+        </div>
+      </div>
+
+      <Panel title="All notifications" subtitle="Most recent events first">
+        <div className="full-alert-list">
+          {alerts.map(a => (
+            <div
+              className={`full-alert ${a.read ? 'read' : ''}`}
+              key={a._id || a.id}
+            >
+              <div className={`alert-icon ${a.kind}`}>
+                <AlertTriangle size={17} />
+              </div>
+
+              <div className="alert-copy">
+                <b>{a.title}</b>
+                <span>{a.place} · {a.level} dB* estimated</span>
+                <small>
+                  {a.createdAt
+                    ? new Date(a.createdAt).toLocaleString()
+                    : a.ago || ''}
+                </small>
+              </div>
+
+              {!a.read && (
+                <span className="unread-label">NEW</span>
+              )}
+
+              {!a.read && (
+                <button
+                  className="text-btn"
+                  onClick={() => markOneRead(a)}
+                >
+                  Mark read
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        {!alerts.length && (
+          <div className="empty-state">No alerts at the moment.</div>
+        )}
+      </Panel>
+
+      <div className="footnote">
+        Alerts are stored in MongoDB and linked to your account.
+        Browser microphone readings are uncalibrated estimates.
+      </div>
+    </>
+  );
+}
+
+function ReportsPage({ readings, locations = [], onExport, pushNotice }) {
+  const [reportType, setReportType] = useState('summary');
+  const [showReport, setShowReport] = useState(false);
+
+  const validReadings = readings.filter(r => Number.isFinite(Number(r.db)));
+
+  const avg = validReadings.reduce(
+    (sum, r) => sum + Number(r.db), 0
+  ) / (validReadings.length || 1);
+
+  const peak = validReadings.reduce(
+    (best, r) => Number(r.db) > Number(best.db) ? r : best,
+    validReadings[0] || { db: 0, place: '—' }
+  );
+
+  const counts = ['Low', 'Moderate', 'High', 'Very High'].map(level => ({
+    level,
+    count: validReadings.filter(r => levelName(r.db) === level).length
+  }));
+
+  const locationNames = [
+    ...new Set([
+      ...locations.map(location => location.name),
+      ...validReadings.map(r => r.place)
+    ].filter(Boolean))
+  ];
+
+  const locationStats = locationNames.map(name => {
+    const items = validReadings.filter(
+      r => String(r.place).toLowerCase() === String(name).toLowerCase()
+    );
+    const total = items.reduce((sum, r) => sum + Number(r.db), 0);
+
+    return {
+      name,
+      count: items.length,
+      average: items.length ? total / items.length : 0,
+      peak: items.length ? Math.max(...items.map(r => Number(r.db))) : 0
+    };
+  });
+
+  const lastSevenDays = validReadings.filter(r => {
+    const date = new Date(r.recordedAt || r.createdAt || r.date);
+    const now = new Date();
+    const start = new Date();
+    start.setDate(now.getDate() - 6);
+    start.setHours(0, 0, 0, 0);
+    return !Number.isNaN(date.getTime()) && date >= start && date <= now;
+  });
+
+  const title = reportType === 'locations'
+    ? 'Location Comparison Report'
+    : reportType === 'weekly'
+      ? 'Weekly Monitoring Report'
+      : 'Noise Activity Summary';
+
+  const reportReadings = reportType === 'weekly'
+    ? lastSevenDays
+    : validReadings;
+
+  const printReport = type => {
+    setReportType(type);
+    setShowReport(true);
+    setTimeout(() => window.print(), 300);
+  };
+
+  return <>
+    <PageHeading
+      eyebrow="REPORT CENTER"
+      title="Reports & exports"
+      description="Generate reports from your MongoDB monitoring records."
+      actions={<Button onClick={onExport}><Download size={15}/> Export CSV</Button>}
+    />
+
+    <div className="report-cards">
+      <div className="report-card">
+        <div className="report-art purple-art"><Activity size={25}/></div>
+        <div>
+          <b>Noise activity summary</b>
+          <p>Summary of saved readings and noise categories.</p>
+          <Button secondary small onClick={() => {
+            setReportType('summary');
+            setShowReport(true);
+          }}>Preview report</Button>
+        </div>
+      </div>
+
+      <div className="report-card">
+        <div className="report-art orange-art"><Map size={25}/></div>
+        <div>
+          <b>Location comparison</b>
+          <p>Compare average and peak estimates by location.</p>
+          <Button secondary small onClick={() => printReport('locations')}>
+            Print / Save PDF
+          </Button>
+        </div>
+      </div>
+
+      <div className="report-card">
+        <div className="report-art green-art"><CalendarDays size={25}/></div>
+        <div>
+          <b>Weekly monitoring report</b>
+          <p>Readings recorded during the last seven days.</p>
+          <Button secondary small onClick={() => printReport('weekly')}>
+            Print / Save PDF
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <Panel title="Export data" subtitle="Your account's MongoDB monitoring records">
+      <div className="export-row">
+        <div className="export-icon"><Download size={20}/></div>
+        <div>
+          <b>Noise readings dataset</b>
+          <small>{validReadings.length} MongoDB records · CSV format</small>
+        </div>
+        <Button onClick={onExport}>Download CSV</Button>
+      </div>
+
+      <div className="export-row">
+        <div className="export-icon pdf"><BookOpen size={20}/></div>
+        <div>
+          <b>PDF report generator</b>
+          <small>Generate a printable A4 report from saved readings.</small>
+        </div>
+        <Button secondary onClick={() => printReport('summary')}>
+          Print / Save PDF
+        </Button>
+      </div>
+    </Panel>
+
+    {showReport && <div className="report-preview-wrap">
+      <div className="report-preview-actions">
+        <b>Report preview</b>
+        <div>
+          <Button secondary onClick={() => setShowReport(false)}>Close preview</Button>
+          <Button onClick={() => window.print()}>Print / Save PDF</Button>
+        </div>
+      </div>
+
+      <article className="report-print">
+        <header>
+          <div className="report-brand">
+            NOISEWATCH <span>ENVIRONMENTAL INTELLIGENCE</span>
+          </div>
+          <small>GENERATED {new Date().toLocaleString()}</small>
+        </header>
+
+        <h1>{title}</h1>
+        <p className="report-lead">
+          This report is generated from monitoring records saved in your MongoDB account.
+        </p>
+
+        <div className="report-metrics">
+          <div><small>Total readings</small><strong>{reportReadings.length}</strong></div>
+          <div><small>Average estimate</small><strong>
+            {(reportReadings.reduce((sum, r) => sum + Number(r.db), 0) /
+              (reportReadings.length || 1)).toFixed(1)} dB*
+          </strong></div>
+          <div><small>Peak estimate</small><strong>
+            {Number(reportReadings.reduce(
+              (best, r) => Number(r.db) > Number(best.db) ? r : best,
+              reportReadings[0] || { db: 0 }
+            ).db).toFixed(1)} dB*
+          </strong></div>
+        </div>
+
+        {reportType === 'locations' ? <>
+          <h2>Location comparison</h2>
+          <table>
+            <thead><tr>
+              <th>Location</th><th>Readings</th><th>Average estimate</th><th>Peak estimate</th>
+            </tr></thead>
+            <tbody>
+              {locationStats.map(item => <tr key={item.name}>
+                <td>{item.name}</td>
+                <td>{item.count}</td>
+                <td>{item.count ? item.average.toFixed(1) : '—'} dB*</td>
+                <td>{item.count ? item.peak.toFixed(1) : '—'} dB*</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </> : <>
+          <h2>Noise category summary</h2>
+          <table>
+            <thead><tr><th>Category</th><th>Reading count</th></tr></thead>
+            <tbody>
+              {counts.map(c => <tr key={c.level}>
+                <td>{c.level}</td><td>{c.count}</td>
+              </tr>)}
+            </tbody>
+          </table>
+        </>}
+
+        <h2>{reportType === 'weekly' ? 'Last seven days' : 'Recorded readings'}</h2>
+        <table>
+          <thead><tr>
+            <th>Location</th><th>Area</th><th>Estimate</th><th>Date</th><th>Time</th>
+          </tr></thead>
+          <tbody>
+            {reportReadings.slice(0, 100).map((r, index) => {
+              const date = new Date(r.recordedAt || r.createdAt || r.date);
+              return <tr key={r._id || r.id || index}>
+                <td>{r.place || '—'}</td>
+                <td>{r.area || '—'}</td>
+                <td>{Number(r.db).toFixed(1)} dB*</td>
+                <td>{Number.isNaN(date.getTime()) ? (r.date || '—') : date.toLocaleDateString()}</td>
+                <td>{Number.isNaN(date.getTime()) ? (r.time || '—') : date.toLocaleTimeString()}</td>
+              </tr>;
+            })}
+            {reportReadings.length === 0 && <tr>
+              <td colSpan="5">No readings available for this report.</td>
+            </tr>}
+          </tbody>
+        </table>
+
+        <p className="report-disclaimer">
+          * Values are uncalibrated microphone estimates, not certified dB SPL / dB(A)
+          measurements. This report is for project monitoring purposes only.
+        </p>
+        <footer>NoiseWatch · MCA Project · MongoDB account data</footer>
+      </article>
+    </div>}
+  </>;
+}
+function LocationsPage({ locations, setLocations, pushNotice }) {
+  const [show, setShow] = useState(false);
+  const [name, setName] = useState('');
+  const [type, setType] = useState('Residential');
+  const [saving, setSaving] = useState(false);
+
+  const add = async () => {
+    if (!name.trim()) {
+      pushNotice('Please enter a location name.');
+      return;
+    }
+
+    try {
+      setSaving(true);
+
+      const result = await apiRequest('/locations', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          type,
+          status: 'Active'
+        })
+      });
+
+      setLocations(old => [result.data, ...old]);
+      setName('');
+      setType('Residential');
+      setShow(false);
+
+      pushNotice('Location saved successfully in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not save location.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const toggleStatus = async (location) => {
+    try {
+      const newStatus =
+        location.status === 'Active' ? 'Inactive' : 'Active';
+
+      const result = await apiRequest(
+        `/locations/${location._id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ status: newStatus })
+        }
+      );
+
+      setLocations(old =>
+        old.map(item =>
+          item._id === location._id ? result.data : item
+        )
+      );
+
+      pushNotice('Location status updated in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not update location.');
+    }
+  };
+
+  const removeLocation = async (location) => {
+    try {
+      await apiRequest(`/locations/${location._id}`, {
+        method: 'DELETE'
+      });
+
+      setLocations(old =>
+        old.filter(item => item._id !== location._id)
+      );
+
+      pushNotice('Location deleted from MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not delete location.');
+    }
+  };
+
+  return (
+    <>
+      <PageHeading
+        eyebrow="NETWORK MANAGEMENT"
+        title="Monitoring locations"
+        description="Organize the places where noise observations are collected."
+        actions={
+          <Button onClick={() => setShow(!show)}>
+            <Plus size={15} /> Add location
+          </Button>
+        }
+      />
+
+      {show && (
+        <Panel
+          title="Add a monitoring location"
+          subtitle="This location will be saved in your MongoDB account."
+        >
+          <div className="inline-form">
+            <input
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="Location name"
+            />
+
+            <select
+              value={type}
+              onChange={e => setType(e.target.value)}
+            >
+              <option>Residential</option>
+              <option>Commercial</option>
+              <option>Educational</option>
+              <option>Transport</option>
+              <option>Industrial</option>
+              <option>Sensitive</option>
+            </select>
+
+            <Button onClick={add} disabled={saving}>
+              {saving ? 'Saving...' : 'Save location'}
+            </Button>
+          </div>
+        </Panel>
+      )}
+
+      <div className="stat-grid three">
+        <StatCard
+          label="Total locations"
+          value={locations.length}
+          change="Across mapped areas"
+          foot="configured locations"
+          icon={MapPin}
+        />
+
+        <StatCard
+          label="Active locations"
+          value={locations.filter(l => l.status === 'Active').length}
+          change="Currently enabled"
+          foot="monitoring points"
+          icon={LocateFixed}
+          tone="green"
+        />
+
+        <StatCard
+          label="Total observations"
+          value={locations.reduce((s, l) => s + (l.readings || 0), 0)}
+          change="Sample count"
+          foot="all locations"
+          icon={Activity}
+          tone="purple"
+        />
+      </div>
+
+      <Panel
+        title="Location directory"
+        subtitle="Manage your monitoring network"
+      >
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>LOCATION</th>
+                <th>AREA TYPE</th>
+                <th>READINGS</th>
+                <th>STATUS</th>
+                <th>ACTION</th>
+              </tr>
+            </thead>
+
+            <tbody>
+              {locations.map(location => (
+                <tr key={location._id}>
+                  <td>
+                    <div className="location-cell">
+                      <span className="location-icon">
+                        <MapPin size={14} />
+                      </span>
+                      <b>{location.name}</b>
+                    </div>
+                  </td>
+
+                  <td>{location.type}</td>
+                  <td>{location.readings || 0}</td>
+                  <td><Status value={location.status} /></td>
+
+                  <td>
+                    <button
+                      className="text-btn"
+                      onClick={() => toggleStatus(location)}
+                    >
+                      Toggle status
+                    </button>
+
+                    <button
+                      className="text-btn danger-text"
+                      onClick={() => removeLocation(location)}
+                    >
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              ))}
+
+              {locations.length === 0 && (
+                <tr>
+                  <td colSpan="5">No locations added yet.</td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Panel>
+
+      <div className="footnote">
+        Location entries are securely stored in your MongoDB account.
+      </div>
+    </>
+  );
+}
+
+
+function DevicesPage({ devices, setDevices, pushNotice }) {
+  const [show, setShow] = useState(false);
+  const [name, setName] = useState('');
+  const [type, setType] = useState('Browser');
+  const [status, setStatus] = useState('Ready');
+
+  const add = async () => {
+    if (!name.trim()) {
+      pushNotice('Enter a device name first.');
+      return;
+    }
+
+    const deviceCode = `DEV-${String(Date.now()).slice(-6)}`;
+
+    try {
+      const result = await apiRequest('/devices', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: name.trim(),
+          deviceCode,
+          type,
+          status
+        })
+      });
+
+      const savedDevice = result.data;
+      setDevices(old => [savedDevice, ...old]);
+
+      setName('');
+      setType('Browser');
+      setStatus('Ready');
+      setShow(false);
+      pushNotice('Device registered successfully in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not register device.');
+    }
+  };
+
+  const toggleStatus = async (device) => {
+    const newStatus = device.status === 'Ready' ? 'Offline' : 'Ready';
+
+    try {
+      const result = await apiRequest(`/devices/${device._id}/`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: newStatus })
+      });
+
+      setDevices(old =>
+        old.map(d => d._id === device._id ? result.data : d)
+      );
+
+      pushNotice('Device status updated in MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not update device status.');
+    }
+  };
+
+  const removeDevice = async (device) => {
+    try {
+      await apiRequest(`/devices/${device._id}`, {
+        method: 'DELETE'
+      });
+
+      setDevices(old => old.filter(d => d._id !== device._id));
+      pushNotice('Device deleted from MongoDB.');
+    } catch (error) {
+      pushNotice(error.message || 'Could not delete device.');
+    }
+  };
+
+  return <>
+    <PageHeading
+      eyebrow="HARDWARE & INPUTS"
+      title="Monitoring devices"
+      description="View audio input sources and future sensor integrations."
+      actions={
+        <Button onClick={() => setShow(v => !v)}>
+          <Plus size={15}/> Register device
+        </Button>
+      }
+    />
+
+    {show && <Panel title="Register a device" subtitle="Create a device record in your MongoDB account">
+      <div className="inline-form">
+        <input
+          value={name}
+          onChange={e => setName(e.target.value)}
+          placeholder="Device name"
+        />
+        <select value={type} onChange={e => setType(e.target.value)}>
+          <option>Browser</option>
+          <option>IoT sensor</option>
+          <option>External meter</option>
+        </select>
+        <select value={status} onChange={e => setStatus(e.target.value)}>
+          <option>Ready</option>
+          <option>Offline</option>
+          <option>Planned</option>
+        </select>
+        <Button onClick={add}>Save device</Button>
+      </div>
+    </Panel>}
+
+    <div className="device-grid">
+      {devices.map(d => (
+        <div className="device-card" key={d._id || d.deviceCode}>
+          <div className="device-top">
+            <div className="device-icon"><Mic size={21}/></div>
+            <Status value={d.status}/>
+          </div>
+
+          <h3>{d.name}</h3>
+          <span className="device-id">
+            {d.deviceCode} · {d.type}
+          </span>
+
+          <div className="device-meta">
+            <span>Last activity</span>
+            <b>{d.lastSeenAt ? new Date(d.lastSeenAt).toLocaleString() : 'Just registered'}</b>
+          </div>
+
+          <div className="device-progress">
+            <i style={{
+              width: d.status === 'Ready' ? '100%' :
+                     d.status === 'Offline' ? '12%' : '0%'
+            }}/>
+          </div>
+
+          <small>
+            {d.status === 'Ready' ? 'Available for browser capture' :
+             d.status === 'Offline' ? 'No recent connection' :
+             'Planned integration'}
+          </small>
+
+          <div className="device-actions">
+            <button className="text-btn" onClick={() => toggleStatus(d)}>
+              Toggle status
+            </button>
+            <button className="text-btn danger-text" onClick={() => removeDevice(d)}>
+              Remove
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+
+    <Panel title="Future sensor integrations" subtitle="Potential hardware options for a more accurate monitoring network">
+      <div className="sensor-options">
+        <div>
+          <div className="sensor-icon"><Radio/></div>
+          <b>ESP32 + sound sensor</b>
+          <p>IoT data acquisition and wireless transmission.</p>
+          <span>Hardware integration</span>
+        </div>
+        <div>
+          <div className="sensor-icon"><Gauge/></div>
+          <b>Calibrated sound meter</b>
+          <p>Reference measurements for sound pressure level.</p>
+          <span>Measurement validation</span>
+        </div>
+        <div>
+          <div className="sensor-icon"><Globe2/></div>
+          <b>External monitoring API</b>
+          <p>Import trusted sensor or environmental datasets.</p>
+          <span>Data integration</span>
+        </div>
+      </div>
+    </Panel>
+
+    <div className="footnote">
+      Device records are securely stored in your MongoDB account.
+      A browser microphone is not a certified environmental sound sensor;
+      hardware requires calibration and backend ingestion.
+    </div>
+  </>;
+}
 function AwarenessPage(){const [selected,setSelected]=useState(-1);const cards=[{title:'Reduce everyday noise',text:'Maintain vehicles, avoid unnecessary honking, use quieter equipment and respect quiet hours.',detail:'Practical actions: keep vehicle silencers maintained, avoid unnecessary honking, lower speaker volume, choose quieter appliances where possible and follow local quiet-hour rules.',Icon:Wind,tone:'green'},{title:'Identify potential hotspots',text:'Repeated elevated readings can help identify locations that may need more detailed assessment.',detail:'Compare readings at the same location across different times. Check whether high readings repeat, note nearby traffic or construction, and verify unusual results with a calibrated sound-level meter.',Icon:AlertTriangle,tone:'orange'},{title:'Protect sensitive spaces',text:'Consider schools, hospitals, libraries and residential areas when planning monitoring locations.',detail:'Prioritize monitoring near schools, hospitals, libraries and homes. Record the time, distance from the source and local conditions so observations can be interpreted responsibly.',Icon:ShieldCheck,tone:'blue'},{title:'Understand the data',text:'Compare measurements over time and consider time, distance, microphone type and calibration.',detail:'A phone or laptop microphone gives only an approximate, device-dependent estimate. Compare trends rather than treating a single value as official dB(A). Use calibrated equipment for formal assessment.',Icon:BookOpen,tone:'purple'}];return <><PageHeading eyebrow="LEARN & TAKE ACTION" title="Noise awareness center" description="Understand noise pollution and discover practical ways to reduce exposure."/><div className="awareness-hero"><div><span className="eyebrow">A QUIETER TOMORROW</span><h2>Small changes can make a quieter community.</h2><p>Noise mapping helps communities identify patterns, understand potential hotspots and prioritize further investigation.</p><Button onClick={()=>{document.getElementById('learn-cards')?.scrollIntoView({behavior:'smooth'});setSelected(0);}}>Explore learning cards <ChevronRight size={15}/></Button></div><div className="awareness-art"><Waves size={90}/><Volume2 size={36}/></div></div><div className="awareness-grid" id="learn-cards">{cards.map((c,i)=><button type="button" className={`learn-card ${selected===i?'selected':''}`} key={c.title} onClick={()=>setSelected(selected===i?-1:i)} aria-expanded={selected===i}><div className={`learn-icon ${c.tone}`}><c.Icon/></div><h3>{c.title}</h3><p>{c.text}</p><span className="learn-more">{selected===i?'Close details':'Read more'} <ChevronRight size={13}/></span></button>)}</div>{selected>=0&&<Panel title={cards[selected].title} subtitle="Practical guidance"><p className="learning-detail">{cards[selected].detail}</p><Button secondary onClick={()=>setSelected(-1)}>Close</Button></Panel>}<div className="footnote">This educational section is not medical advice or a legal compliance assessment. Noise exposure guidance depends on context and applicable standards.</div></>}
-function SettingsPage({threshold,setThreshold,notifications,setNotifications,profileName,setProfileName,dark,setDark,pushNotice}){return <><PageHeading eyebrow="PREFERENCES" title="Workspace settings" description="Configure your project profile and monitoring preferences."/><div className="settings-grid"><Panel title="Profile information" subtitle="Basic workspace identity"><label className="field-label">Display name<input value={profileName} onChange={e=>setProfileName(e.target.value)}/></label><label className="field-label">Workspace name<input defaultValue="City monitoring project"/></label><Button onClick={()=>pushNotice('Profile preferences updated locally.')}>Save changes</Button></Panel><Panel title="Monitoring preferences" subtitle="Configure local alert thresholds"><label className="field-label">Noise alert threshold <b>{threshold} dB*</b><input type="range" min="20" max="120" value={threshold} onChange={e=>setThreshold(Number(e.target.value))}/><small className="muted">A local alert is added when a saved reading meets or exceeds this threshold.</small></label><div className="setting-toggle"><div><b>Notifications</b><small>Show in-app alert events for high readings</small></div><button className={`toggle ${notifications?'on':''}`} onClick={()=>setNotifications(!notifications)}><i/></button></div><div className="browser-permission"><span>Browser notification permission</span><Button secondary small onClick={async()=>{if(!('Notification' in window)){pushNotice('This browser does not support desktop notifications.');return;}const result=await Notification.requestPermission();pushNotice(result==='granted'?'Desktop notifications enabled.':'Desktop notification permission was not granted.');}}>Enable desktop alerts</Button></div><label className="field-label">Appearance<select value={dark?'Dark':'Light'} onChange={e=>setDark(e.target.value==='Dark')}><option>Dark</option><option>Light</option></select></label><Button onClick={()=>pushNotice('Monitoring preferences saved in this demo session.')}>Save preferences</Button></Panel><Panel title="About this project" subtitle="Prototype information"><div className="about-list"><div><span>Application</span><b>NoiseWatch</b></div><div><span>Version</span><b>0.1.0 · Frontend prototype</b></div><div><span>Data mode</span><b>Local sample data</b></div><div><span>Backend status</span><Status value="Not connected"/></div></div></Panel></div></>}
+
+function SettingsPage({
+  threshold,
+  setThreshold,
+  notifications,
+  setNotifications,
+  profileName,
+  setProfileName,
+  workspaceName,
+  setWorkspaceName,
+  dark,
+  setDark,
+  saveSettings,
+  pushNotice
+}) {
+  return (
+    <>
+      <PageHeading
+        eyebrow="PREFERENCES"
+        title="Workspace settings"
+        description="Configure your project profile and monitoring preferences."
+      />
+
+      <div className="settings-grid">
+        <Panel title="Profile information" subtitle="Basic workspace identity">
+          <label className="field-label">
+            Display name
+            <input
+              value={profileName}
+              onChange={e => setProfileName(e.target.value)}
+            />
+          </label>
+
+          <label className="field-label">
+            Workspace name
+            <input
+              value={workspaceName}
+              onChange={e => setWorkspaceName(e.target.value)}
+            />
+          </label>
+
+          <Button onClick={saveSettings}>Save changes</Button>
+        </Panel>
+
+        <Panel title="Monitoring preferences" subtitle="Configure alert thresholds">
+          <label className="field-label">
+            Noise alert threshold <b>{threshold} dB*</b>
+            <input
+              type="range"
+              min="20"
+              max="120"
+              value={threshold}
+              onChange={e => setThreshold(Number(e.target.value))}
+            />
+            <small className="muted">
+              An alert is added when a saved reading meets or exceeds this threshold.
+            </small>
+          </label>
+
+          <div className="setting-toggle">
+            <div>
+              <b>Notifications</b>
+              <small>Show in-app alert events for high readings</small>
+            </div>
+            <button
+              className={`toggle ${notifications ? 'on' : ''}`}
+              onClick={() => setNotifications(!notifications)}
+            >
+              <i />
+            </button>
+          </div>
+
+          <div className="browser-permission">
+            <span>Browser notification permission</span>
+            <Button
+              secondary
+              small
+              onClick={async () => {
+                if (!('Notification' in window)) {
+                  pushNotice('This browser does not support desktop notifications.');
+                  return;
+                }
+                const result = await Notification.requestPermission();
+                pushNotice(
+                  result === 'granted'
+                    ? 'Desktop notifications enabled.'
+                    : 'Desktop notification permission was not granted.'
+                );
+              }}
+            >
+              Enable desktop alerts
+            </Button>
+          </div>
+
+          <label className="field-label">
+            Appearance
+            <select
+              value={dark ? 'Dark' : 'Light'}
+              onChange={e => setDark(e.target.value === 'Dark')}
+            >
+              <option>Dark</option>
+              <option>Light</option>
+            </select>
+          </label>
+
+          <Button onClick={saveSettings}>Save preferences</Button>
+        </Panel>
+
+        <Panel title="About this project" subtitle="Prototype information">
+          <div className="about-list">
+            <div><span>Application</span><b>NoiseWatch</b></div>
+            <div><span>Version</span><b>0.2.0 · MongoDB integrated</b></div>
+            <div><span>Data mode</span><b>MongoDB</b></div>
+            <div><span>Backend status</span><Status value="API configured" /></div>
+          </div>
+        </Panel>
+      </div>
+    </>
+  );
+}
 export default App;
